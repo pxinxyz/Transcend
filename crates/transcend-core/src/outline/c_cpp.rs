@@ -67,10 +67,9 @@ impl LanguageOutline for CppOutline {
 }
 
 fn extract_doc_comment(node: &Node, source: &[u8]) -> Option<String> {
-    let prefix = std::str::from_utf8(&source[..node.start_byte()]).ok()?;
     let mut doc_lines = Vec::new();
 
-    for line in prefix.lines().rev() {
+    for line in super::preceding_lines(source, node.start_byte()) {
         let trimmed = line.trim();
         if trimmed.starts_with("/**") || trimmed.starts_with("/*") || trimmed.starts_with("*/") {
             let clean = trimmed
@@ -88,7 +87,8 @@ fn extract_doc_comment(node: &Node, source: &[u8]) -> Option<String> {
                 doc_lines.push(clean);
             }
         } else if trimmed.starts_with("//") {
-            let clean = trimmed.trim_start_matches("//").trim();
+            let text = trimmed.trim_start_matches('/');
+            let clean = text.strip_prefix('!').unwrap_or(text).trim();
             if !clean.is_empty() {
                 doc_lines.push(clean);
             }

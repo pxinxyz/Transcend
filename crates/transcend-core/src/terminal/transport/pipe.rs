@@ -115,7 +115,7 @@ impl PipeTransport {
 
         // Background stdout reader task
         let buf_clone1 = Arc::clone(&buffer);
-        tokio::spawn(async move {
+        let mut stdout_task = tokio::spawn(async move {
             let mut buf = [0u8; 8192];
             loop {
                 match stdout.read(&mut buf).await {
@@ -131,7 +131,7 @@ impl PipeTransport {
 
         // Background stderr reader task
         let buf_clone2 = Arc::clone(&buffer);
-        tokio::spawn(async move {
+        let mut stderr_task = tokio::spawn(async move {
             let mut buf = [0u8; 8192];
             loop {
                 match stderr.read(&mut buf).await {
@@ -149,7 +149,17 @@ impl PipeTransport {
         let running_clone = Arc::clone(&is_running);
         let code_clone = Arc::clone(&exit_code);
         tokio::spawn(async move {
-            match child.wait().await {
+            let result = child.wait().await;
+            if tokio::time::timeout(std::time::Duration::from_millis(250), async {
+                let _ = tokio::join!(&mut stdout_task, &mut stderr_task);
+            })
+            .await
+            .is_err()
+            {
+                stdout_task.abort();
+                stderr_task.abort();
+            }
+            match result {
                 Ok(status) => {
                     let code = status
                         .code()

@@ -173,7 +173,7 @@ impl PtyTransport {
                 loop {
                     match child.try_wait() {
                         Ok(Some(status)) => {
-                            let code = if status.success() { 0 } else { 1 };
+                            let code = status.exit_code() as i32;
                             code_waiter.store(code, Ordering::SeqCst);
                             running_waiter.store(false, Ordering::SeqCst);
                             break;

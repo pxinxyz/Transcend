@@ -38,7 +38,7 @@ Recommended order of operations:
 1. `find` — locate relevant paths (directory radar, extension census).
 2. `outline` — map a file's symbol hierarchy before reading it (use format "skeleton" for maximum token savings).
 3. `read_symbol` — pull exactly one symbol's source instead of the whole file.
-4. `search` — regex search returning per-file clusters plus a directory density radar.
+4. `search` — regex or literal search with per-file matches and directory totals.
 5. `find_symbol` — locate definitions by name/kind across the workspace.
 6. `lsp_definition` / `lsp_references` / `lsp_hover` / `lsp_diagnostics` — compiler-resolved semantics; each falls back to Tree-sitter heuristics when no language server is installed.
 7. `patch` / `batch_patch` — edit by symbol, span, or text with AST preflight validation; `batch_patch` is transactional across files.
@@ -188,7 +188,7 @@ impl TranscendServer {
     /// High-performance code search returning structured, token-compact results.
     #[tool(
         name = "search",
-        description = "High-performance code search returning structured, token-compact results"
+        description = "Search by regex or literal text (options.literal), with per-file matches, optional context and directory totals"
     )]
     pub async fn search(
         &self,
@@ -491,7 +491,7 @@ impl TranscendServer {
     /// Transactionally apply multiple patches across files with AST preflight and rollback guarantees.
     #[tool(
         name = "batch_patch",
-        description = "Transactionally apply multiple patches across files with AST preflight and rollback guarantees"
+        description = "Apply edits in order and check each final file before writing. The last result for each file reports AST validation."
     )]
     pub async fn batch_patch(
         &self,
@@ -550,7 +550,7 @@ Recommended order of operations:
 1. `find` — locate relevant paths (directory radar, extension census).
 2. `outline` — map a file's symbol hierarchy before reading it (use format "skeleton" for maximum token savings).
 3. `read_symbol` — pull exactly one symbol's source instead of the whole file.
-4. `search` — regex search returning per-file clusters plus a directory density radar.
+4. `search` — regex or literal search with per-file matches and directory totals.
 5. `find_symbol` — locate definitions by name/kind across the workspace.
 6. `lsp_definition` / `lsp_references` / `lsp_hover` / `lsp_diagnostics` — compiler-resolved semantics; each falls back to Tree-sitter heuristics when no language server is installed.
 7. `patch` / `batch_patch` — edit by symbol, span, or text with AST preflight validation; `batch_patch` is transactional across files.
@@ -1011,7 +1011,7 @@ pub fn compute() -> i32 {
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
 
         let server_task = tokio::spawn(async move {
-            let running = TranscendServer::default()
+            let running = pinned_server()
                 .serve(server_io)
                 .await
                 .expect("server should serve over duplex");
@@ -1054,6 +1054,84 @@ pub fn compute() -> i32 {
             "read_file should return Cargo.toml content: {called_text}"
         );
         assert_ne!(called.is_error, Some(true), "call should not be an error");
+
+        let search = listed
+            .tools
+            .iter()
+            .find(|tool| tool.name == "search")
+            .unwrap();
+        assert_eq!(
+            search.input_schema["properties"]["options"]["properties"]["literal"]["type"],
+            "boolean"
+        );
+        let search_result = client
+            .call_tool(
+                CallToolRequestParams::new("search").with_arguments(
+                    serde_json::json!({
+                        "path": "Cargo.toml",
+                        "pattern": "[package]",
+                        "options": { "literal": true, "context_lines": 1 }
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ),
+            )
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(search_result["total_matches"], 1);
+        assert_eq!(
+            search_result["files"][0]["matches"][0]["line_text"],
+            "[package]"
+        );
+
+        let patch_result = client
+            .call_tool(
+                CallToolRequestParams::new("patch").with_arguments(
+                    serde_json::json!({
+                        "path": "notes.md",
+                        "content": "# Notes\n\nA —\n",
+                        "target_text": "A —",
+                        "replacement": "B 🦀",
+                        "dry_run": true
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ),
+            )
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(patch_result["success"], true);
+        assert_eq!(patch_result["target_span"]["start_line"], 3);
+        assert!(
+            patch_result["diff"]
+                .as_str()
+                .unwrap()
+                .contains("-A —\n+B 🦀")
+        );
+
+        let batch = client.call_tool(
+            CallToolRequestParams::new("batch_patch").with_arguments(
+                serde_json::json!({
+                    "patches": [
+                        { "path": "conditional.c", "content": "int a;\nint b;\n",
+                          "target_text": "int a;", "replacement": "#if A\nint a;\n#else" },
+                        { "path": "conditional.c", "target_text": "int b;", "replacement": "int b;\n#endif" }
+                    ],
+                    "dry_run": true
+                }).as_object().unwrap().clone(),
+            ),
+        ).await.unwrap().structured_content.unwrap();
+        assert_eq!(batch["success"], true);
+        assert_eq!(batch["all_ast_validated"], true);
+        assert_eq!(batch["results"][0]["ast_validated"], false);
+        assert_eq!(batch["results"][1]["ast_validated"], true);
+        assert_eq!(batch["total_files_patched"], 0);
 
         // 3. Missing required arguments must surface as a tool error, not a hang or crash.
         let bad = client

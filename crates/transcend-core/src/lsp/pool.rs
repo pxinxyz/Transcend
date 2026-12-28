@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::Mutex;
 
 use super::registry::{LspRegistry, LspServerProfile};
@@ -19,23 +19,18 @@ type SessionKey = (String, PathBuf);
 
 /// A slot in the pool: either a live session or an in-flight spawn that other
 /// callers can await instead of starting a duplicate language server.
+type SpawnResult = Result<Arc<LspSession>, String>;
+
 enum Slot {
     Live(Arc<LspSession>),
-    Spawning(Arc<Mutex<Option<Arc<LspSession>>>>),
+    Spawning(Arc<Mutex<Option<SpawnResult>>>),
 }
 
 impl Slot {
     fn live_session(&self) -> Option<Arc<LspSession>> {
         match self {
-            Slot::Live(session) => Some(Arc::clone(session)),
-            Slot::Spawning(_) => None,
-        }
-    }
-
-    fn last_used(&self) -> Option<Instant> {
-        match self {
-            Slot::Live(session) => Some(session.last_used()),
-            Slot::Spawning(_) => Some(Instant::now()),
+            Slot::Live(session) if !session.is_closed() => Some(Arc::clone(session)),
+            _ => None,
         }
     }
 }
@@ -70,7 +65,7 @@ impl LspSessionPool {
             return Ok(None);
         };
 
-        let Some(binary) = LspRegistry::resolve_binary(profile) else {
+        let Some((_, binary)) = LspRegistry::resolve_binary_path(profile) else {
             return Ok(None);
         };
 
@@ -85,8 +80,8 @@ impl LspSessionPool {
             match pool.get(&key) {
                 Some(Slot::Live(existing)) => {
                     let session = Arc::clone(existing);
-                    drop(pool);
                     session.touch();
+                    drop(pool);
                     return Ok(Some((session, profile)));
                 }
                 Some(Slot::Spawning(slot)) => Arc::clone(slot),
@@ -100,31 +95,24 @@ impl LspSessionPool {
 
         // We either own the placeholder or are waiting on someone who does.
         let mut guard = placeholder.lock().await;
-        if let Some(session) = guard.as_ref() {
-            // Another caller finished the spawn while we waited.
-            let session = Arc::clone(session);
-            drop(guard);
+        if let Some(result) = guard.as_ref() {
+            let session = result.clone()?;
             session.touch();
             return Ok(Some((session, profile)));
         }
 
-        // Cold start, with the pool map lock released.
-        let spawned = match LspSession::spawn(&binary, profile, root).await {
+        let result = LspSession::spawn(&binary, profile, root).await;
+        let mut pool = self.sessions.lock().await;
+        *guard = Some(result.clone());
+        let spawned = match result {
             Ok(session) => session,
             Err(e) => {
-                // Remove the placeholder so a later call can retry.
-                let mut pool = self.sessions.lock().await;
                 pool.remove(&key);
                 return Err(e);
             }
         };
-
-        *guard = Some(Arc::clone(&spawned));
-        drop(guard);
-
-        let mut pool = self.sessions.lock().await;
+        spawned.touch();
         pool.insert(key, Slot::Live(Arc::clone(&spawned)));
-        drop(pool);
 
         Ok(Some((spawned, profile)))
     }
@@ -140,32 +128,19 @@ impl LspSessionPool {
     /// Without this, every language server touched during a daemon's lifetime stays
     /// resident (each holding hundreds of MB of index), since nothing else evicts.
     async fn reclaim_idle(&self) {
-        let stale: Vec<SessionKey> = {
-            let pool = self.sessions.lock().await;
-            pool.iter()
-                .filter(|(_, slot)| {
-                    slot.last_used()
-                        .is_some_and(|used| used.elapsed() > IDLE_SESSION_TTL)
-                })
-                .map(|(key, _)| key.clone())
-                .collect()
-        };
-
-        if stale.is_empty() {
-            return;
-        }
-
-        let mut evicted = Vec::new();
-        {
+        let evicted: Vec<_> = {
             let mut pool = self.sessions.lock().await;
-            for key in stale {
-                if let Some(slot) = pool.remove(&key) {
-                    evicted.push(slot);
+            pool.extract_if(|_, slot| match slot {
+                Slot::Live(session) => {
+                    session.is_closed()
+                        || (Arc::strong_count(session) == 1
+                            && session.last_used().elapsed() > IDLE_SESSION_TTL)
                 }
-            }
-        }
-
-        for slot in evicted {
+                Slot::Spawning(_) => false,
+            })
+            .collect()
+        };
+        for (_, slot) in evicted {
             if let Slot::Live(session) = slot {
                 session.shutdown().await;
             }

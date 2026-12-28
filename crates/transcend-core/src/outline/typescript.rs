@@ -21,10 +21,9 @@ impl TypeScriptOutline {
     }
 
     fn extract_doc_comment(node: &Node, source: &[u8]) -> Option<String> {
-        let prefix = std::str::from_utf8(&source[..node.start_byte()]).ok()?;
         let mut doc_lines = Vec::new();
 
-        for line in prefix.lines().rev() {
+        for line in super::preceding_lines(source, node.start_byte()) {
             let trimmed = line.trim();
             if trimmed.starts_with("/**") || trimmed.starts_with("/*") || trimmed.starts_with("*/")
             {

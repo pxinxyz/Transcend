@@ -3,8 +3,9 @@
 //! Provides bounded line/byte file reading with binary safety, atomic disk writing
 //! with sibling temp files and collision guards, and path-contained workspace deletion.
 
+use memchr::memchr_iter;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -196,8 +197,6 @@ impl FileOps {
             CoreError::General(format!("Failed to rewind file {}: {e}", path.display()))
         })?;
 
-        let mut reader = BufReader::new(file);
-        let mut line_buf = Vec::new();
         let start_line = req.start_line.unwrap_or(1).max(1);
         let end_line_req = req.end_line;
 
@@ -216,71 +215,65 @@ impl FileOps {
         let max_bytes = req.max_bytes.unwrap_or(DEFAULT_MAX_READ_BYTES);
         let line_numbers = req.line_numbers.unwrap_or(false);
 
-        let mut content = String::new();
-        let mut truncated = false;
         let mut total_lines = 0usize;
-        let mut actual_end_line = start_line;
-        let mut collected_any = false;
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 65536];
+        let mut last = None;
+        let mut truncated = false;
+        let first = start_line - 1;
+        let end = end_line_req.unwrap_or(usize::MAX);
 
-        while reader.read_until(b'\n', &mut line_buf).map_err(|e| {
-            CoreError::General(format!("Failed to read line from {}: {e}", path.display()))
-        })? > 0
-        {
-            total_lines += 1;
-            let line_no = total_lines;
-
-            if line_no >= start_line && end_line_req.is_none_or(|el| line_no <= el) && !truncated {
-                let decoded_line = String::from_utf8_lossy(&line_buf);
-                let formatted_line = if line_numbers {
-                    format!("{:5} | {}", line_no, decoded_line)
-                } else {
-                    decoded_line.into_owned()
-                };
-
-                if content.len() + formatted_line.len() > max_bytes {
-                    let remaining_budget = max_bytes.saturating_sub(content.len());
-                    if remaining_budget > 0 {
-                        // `max_bytes` is a BYTE budget. Taking `remaining_budget` characters
-                        // instead let a multi-byte file return up to 4x the documented limit,
-                        // which defeats the point of a token-bounded read. Cut on a real char
-                        // boundary so the slice cannot panic.
-                        let cut = crate::floor_char_boundary(&formatted_line, remaining_budget);
-                        content.push_str(&formatted_line[..cut]);
-                    }
-                    truncated = true;
-                } else {
-                    content.push_str(&formatted_line);
-                    actual_end_line = line_no;
-                    collected_any = true;
-                }
+        loop {
+            let n = file.read(&mut chunk)?;
+            if n == 0 {
+                break;
             }
-
-            line_buf.clear();
-
-            // Fast-path: once target end_line has been collected, switch to fast chunked newline counting
-            if let Some(el) = end_line_req
-                && line_no >= el
-            {
-                let mut chunk = [0u8; 65536];
-                let mut has_bytes_after = false;
-                let mut last_byte = 0u8;
-                loop {
-                    let n = reader.read(&mut chunk).map_err(|e| {
-                        CoreError::General(format!(
-                            "Failed to count remaining lines in {}: {e}",
-                            path.display()
-                        ))
-                    })?;
-                    if n == 0 {
-                        break;
-                    }
-                    has_bytes_after = true;
-                    last_byte = chunk[n - 1];
-                    total_lines += chunk[..n].iter().filter(|&&b| b == b'\n').count();
+            let bytes = &chunk[..n];
+            last = bytes.last().copied();
+            let previous = total_lines;
+            total_lines += memchr_iter(b'\n', bytes).count();
+            if truncated || total_lines < first || previous >= end {
+                continue;
+            }
+            let offset = |line: usize| {
+                if line <= previous {
+                    0
+                } else if line > total_lines {
+                    n
+                } else {
+                    memchr_iter(b'\n', bytes)
+                        .nth(line - previous - 1)
+                        .map_or(n, |i| i + 1)
                 }
-                if has_bytes_after && last_byte != b'\n' {
-                    total_lines += 1;
-                }
+            };
+            let selected = &bytes[offset(first)..offset(end)];
+            let keep = selected
+                .len()
+                .min(max_bytes.saturating_add(1).saturating_sub(raw.len()));
+            raw.extend_from_slice(&selected[..keep]);
+            truncated = raw.len() > max_bytes;
+        }
+        total_lines += usize::from(last.is_some_and(|byte| byte != b'\n'));
+
+        let mut content = String::with_capacity(raw.len().min(max_bytes));
+        let mut actual_end_line = start_line;
+        for (i, line) in raw.split_inclusive(|&b| b == b'\n').enumerate() {
+            let number = start_line + i;
+            let before = content.len();
+            if line_numbers {
+                let prefix = format!("{number:5} | ");
+                let remaining = max_bytes - content.len();
+                content.push_str(&prefix[..remaining.min(prefix.len())]);
+            }
+            let text = String::from_utf8_lossy(line);
+            let room = max_bytes - content.len();
+            let cut = crate::floor_char_boundary(&text, room);
+            content.push_str(&text[..cut]);
+            if content.len() > before {
+                actual_end_line = number;
+            }
+            if cut < text.len() {
+                truncated = true;
                 break;
             }
         }
@@ -316,18 +309,6 @@ impl FileOps {
                     start_line, total_lines
                 )),
             });
-        }
-
-        let target_end_line = end_line_req
-            .unwrap_or(total_lines)
-            .min(total_lines)
-            .max(start_line);
-        if actual_end_line < target_end_line {
-            truncated = true;
-        }
-
-        if !collected_any {
-            actual_end_line = start_line.min(total_lines);
         }
 
         Ok(ReadFileResponse {

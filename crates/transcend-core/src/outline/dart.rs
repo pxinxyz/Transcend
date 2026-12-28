@@ -38,10 +38,9 @@ impl LanguageOutline for DartOutline {
 }
 
 fn extract_doc_comment(node: &Node, source: &[u8]) -> Option<String> {
-    let prefix = std::str::from_utf8(&source[..node.start_byte()]).ok()?;
     let mut doc_lines = Vec::new();
 
-    for line in prefix.lines().rev() {
+    for line in super::preceding_lines(source, node.start_byte()) {
         let trimmed = line.trim();
         if trimmed.starts_with("///") {
             let clean = trimmed.trim_start_matches("///").trim();
@@ -104,6 +103,9 @@ fn extract_signature(node: &Node, source: &[u8]) -> Option<String> {
 }
 
 fn find_dart_name<'a>(node: &Node, source: &'a [u8]) -> Option<&'a str> {
+    if let Some(signature) = node.child_by_field_name("signature") {
+        return find_dart_name(&signature, source);
+    }
     if let Some(name_node) = node.child_by_field_name("name") {
         return Some(node_text(&name_node, source).trim());
     }
@@ -224,6 +226,12 @@ fn extract_dart_symbol(
 
         // Functions / Methods
         "method_declaration"
+        | "function_declaration"
+        | "getter_declaration"
+        | "setter_declaration"
+        | "external_function_declaration"
+        | "external_getter_declaration"
+        | "external_setter_declaration"
         | "function_signature"
         | "method_signature"
         | "function_definition" => {

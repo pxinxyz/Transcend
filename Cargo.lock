@@ -1130,6 +1130,7 @@ dependencies = [
  "grep-searcher",
  "ignore",
  "libc",
+ "memchr",
  "portable-pty",
  "regex",
  "serde",

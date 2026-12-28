@@ -27,7 +27,6 @@ edition = "2024"
 license = "MIT"
 authors = ["pxin"]
 repository = "https://github.com/pxinxyz/Transcend"
-homepage = "https://github.com/pxinxyz/Transcend"
 readme = "README.md"
 description = "The High-Performance Native Codebase Intelligence Engine for AI Agents"
 
@@ -49,6 +48,7 @@ schemars = { version = "1.0", features = ["derive"] }
 grep-searcher = "0.1.17"
 grep-regex = "0.1.14"
 grep-matcher = "0.1.9"
+memchr = "2.8"
 regex = "1.11"
 ignore = "0.4.33"
 globset = "0.4"

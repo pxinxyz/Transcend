@@ -30,12 +30,30 @@ struct HeadingEntry {
 }
 
 impl LanguageOutline for MarkdownOutline {
-    fn extract(&self, _tree: &Tree, source: &[u8], options: &OutlineOptions) -> Vec<Symbol> {
+    fn extract(&self, tree: &Tree, source: &[u8], options: &OutlineOptions) -> Vec<Symbol> {
         let text = match std::str::from_utf8(source) {
             Ok(t) => t,
             Err(_) => return Vec::new(),
         };
 
+        let mut heading_rows = Vec::new();
+        let mut cursor = tree.walk();
+        loop {
+            if cursor.node().kind() == "atx_heading" {
+                heading_rows.push(cursor.node().start_position().row);
+            } else if cursor.goto_first_child() {
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    break;
+                }
+            }
+            if cursor.node() == tree.root_node() {
+                break;
+            }
+        }
+        let mut rows = heading_rows.into_iter().peekable();
         let mut headings = Vec::new();
         let lines: Vec<&str> = text.lines().collect();
         let mut byte_offset = 0;
@@ -43,9 +61,14 @@ impl LanguageOutline for MarkdownOutline {
         for (idx, line) in lines.iter().enumerate() {
             let line_len = line.len();
             let trimmed = line.trim_start();
-            if trimmed.starts_with('#') {
+            if rows.next_if_eq(&idx).is_some() && trimmed.starts_with('#') {
                 let hashes = trimmed.chars().take_while(|c| *c == '#').count();
-                if hashes <= 6 && (trimmed.chars().nth(hashes) == Some(' ')) {
+                if hashes <= 6
+                    && trimmed
+                        .as_bytes()
+                        .get(hashes)
+                        .is_some_and(|b| matches!(b, b' ' | b'\t'))
+                {
                     let title = trimmed[hashes..].trim();
                     let start_col = line.len() - trimmed.len() + 1;
                     let end_col = line.len() + 1;

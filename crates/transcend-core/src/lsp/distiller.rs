@@ -102,6 +102,7 @@ impl LspDistiller {
         };
 
         let total_found = arr.len();
+        let mut previews = BTreeMap::new();
 
         for item in arr.iter().take(limit) {
             let Some(uri_str) = item.get("uri").and_then(|u| u.as_str()) else {
@@ -143,19 +144,10 @@ impl LspDistiller {
                 .unwrap_or(0) as usize
                 + 1;
 
-            let line_text = if file_path.exists() {
-                fs::read_to_string(&file_path)
-                    .ok()
-                    .and_then(|content| {
-                        content
-                            .lines()
-                            .nth(start_line.saturating_sub(1))
-                            .map(|l| l.trim().to_string())
-                    })
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
+            previews
+                .entry(file_path)
+                .or_insert_with(Vec::new)
+                .push((start_line, references.len()));
 
             references.push(LspReferenceLocation {
                 file: rel_path,
@@ -167,8 +159,24 @@ impl LspDistiller {
                     start_byte: 0,
                     end_byte: 0,
                 },
-                line_text,
+                line_text: String::new(),
             });
+        }
+
+        for (path, mut requests) in previews {
+            let Ok(content) = fs::read_to_string(path) else {
+                continue;
+            };
+            requests.sort_unstable();
+            let mut lines = content.lines().enumerate().peekable();
+            for (row, index) in requests {
+                while lines.peek().is_some_and(|(n, _)| *n + 1 < row) {
+                    lines.next();
+                }
+                if let Some((_, line)) = lines.peek() {
+                    references[index].line_text = line.trim().to_owned();
+                }
+            }
         }
 
         let truncated = total_found > limit;

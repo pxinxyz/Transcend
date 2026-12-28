@@ -12,13 +12,13 @@ use std::sync::{Arc, Mutex};
 
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{BinaryDetection, SearcherBuilder, Sink, SinkMatch};
-use ignore::overrides::OverrideBuilder;
-use ignore::{WalkBuilder, WalkState};
+use ignore::WalkState;
 
 use transcend_protocol::{FindSymbolRequest, FindSymbolResponse, FoundSymbol, OutlineOptions};
 
 use crate::outline::scanner::{OutlineScanner, SupportedLang};
 use crate::outline::symbol_reader::{SymbolReader, tokenize_identifier};
+use crate::traversal::{FileFilter, relative_path, walker};
 use crate::{CoreError, CoreResult};
 
 pub struct SymbolFinder;
@@ -126,29 +126,13 @@ impl SymbolFinder {
 
         let include_ignored = req.include_ignored.unwrap_or(false);
         let include_hidden = req.include_hidden.unwrap_or(false);
-        let mut walk_builder = WalkBuilder::new(root_path);
-        walk_builder
-            .hidden(!include_hidden)
-            .git_ignore(!include_ignored)
-            .git_global(!include_ignored)
-            .git_exclude(!include_ignored)
-            .parents(!include_ignored);
-
-        if let Some(ref file_pat) = req.file_pattern {
-            let mut override_builder = OverrideBuilder::new(root_path);
-            override_builder
-                .add(file_pat)
-                .map_err(|e| CoreError::InvalidPattern(e.to_string()))?;
-            let overrides = override_builder
-                .build()
-                .map_err(|e| CoreError::InvalidPattern(e.to_string()))?;
-            walk_builder.overrides(overrides);
-        }
+        let filter = FileFilter::new(root_path, req.file_pattern.as_deref())?;
 
         let candidate_files = Arc::new(Mutex::new(Vec::new()));
-        let walk_parallel = walk_builder.build_parallel();
+        let walk_parallel = walker(root_path, include_hidden, !include_ignored).build_parallel();
 
         walk_parallel.run(|| {
+            let filter = &filter;
             let matcher = Arc::clone(&matcher);
             let candidate_files = Arc::clone(&candidate_files);
 
@@ -163,6 +147,9 @@ impl SymbolFinder {
                     Err(_) => return WalkState::Continue,
                 };
 
+                if filter.excludes(&entry) {
+                    return WalkState::Skip;
+                }
                 let path = entry.path();
                 if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
                     return WalkState::Continue;
@@ -221,23 +208,7 @@ impl SymbolFinder {
                 Err(_) => continue,
             };
 
-            let display_path = if let Ok(rel) = file_path.strip_prefix(root_path) {
-                rel.to_string_lossy().replace('\\', "/")
-            } else {
-                file_path.to_string_lossy().replace('\\', "/")
-            };
-            // When `path` names a single file, the search root IS that file, so stripping the
-            // prefix yields "" and every returned symbol carried `file: ""` -- the same defect
-            // fixed in `search`, present here too. Fall back to the file's own name, which is
-            // the only form relative to a root that is the file itself.
-            let display_path = if display_path.is_empty() {
-                file_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_else(|| file_path.to_string_lossy().replace('\\', "/"))
-            } else {
-                display_path
-            };
+            let display_path = relative_path(root_path, file_path);
 
             let outline =
                 match OutlineScanner::parse_bytes(&display_path, &bytes, &lang, &outline_options) {

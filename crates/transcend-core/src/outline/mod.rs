@@ -64,3 +64,17 @@ pub fn clean_signature(sig: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
+
+fn preceding_lines(source: &[u8], offset: usize) -> impl Iterator<Item = &str> {
+    let prefix = &source[..offset];
+    let mut rest = prefix.strip_suffix(b"\n").unwrap_or(prefix);
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let start = memchr::memrchr(b'\n', rest).map_or(0, |i| i + 1);
+        let line = &rest[start..];
+        rest = &rest[..start.saturating_sub(1)];
+        std::str::from_utf8(line.strip_suffix(b"\r").unwrap_or(line)).ok()
+    })
+}

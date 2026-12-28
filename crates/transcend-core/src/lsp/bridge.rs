@@ -75,6 +75,9 @@ impl SymbolCoordinateBridge {
 
         let bare_name = sym_name.split("::").last().unwrap_or(sym_name).trim();
 
+        if bare_name.is_empty() {
+            return Err("A symbol name cannot be empty".into());
+        }
         if let Some(pos) = Self::find_symbol_position(file_path, content, bare_name) {
             return Ok(pos);
         }
@@ -169,35 +172,70 @@ impl SymbolCoordinateBridge {
     /// Splits on `\n` alone so a CRLF file keeps its `\r`, matching how line spans and
     /// columns are counted everywhere else in the workspace.
     fn fallback_text_scan(content: &str, symbol_name: &str) -> Option<(u32, u32)> {
-        for (line_idx, line) in content.split('\n').enumerate() {
-            if let Some(col_idx) = line.find(symbol_name) {
-                // Ensure word boundary before and after
-                let before_ok = col_idx == 0
-                    || !line[..col_idx]
-                        .chars()
-                        .last()
-                        .unwrap_or(' ')
-                        .is_alphanumeric();
-                let after_idx = col_idx + symbol_name.len();
-                let after_ok = after_idx >= line.len()
-                    || !line[after_idx..]
-                        .chars()
-                        .next()
-                        .unwrap_or(' ')
-                        .is_alphanumeric();
-
-                if before_ok && after_ok {
-                    return Some((line_idx as u32, utf16_column(line, col_idx)));
+        if symbol_name.is_empty() {
+            return None;
+        }
+        for (row, line) in content.split('\n').enumerate() {
+            for (col, _) in line.match_indices(symbol_name) {
+                let before = line[..col].chars().next_back();
+                let after = line[col + symbol_name.len()..].chars().next();
+                if !before.is_some_and(identifier_char) && !after.is_some_and(identifier_char) {
+                    return Some((row as u32, utf16_column(line, col)));
                 }
             }
         }
         None
     }
+
+    pub(super) fn identifier_at(content: &str, (row, col): (u32, u32)) -> Option<&str> {
+        let line = content.lines().nth(row as usize)?;
+        let mut units = 0;
+        let mut start = None;
+        for (i, ch) in line.char_indices() {
+            if identifier_char(ch) {
+                start.get_or_insert(i);
+            } else {
+                if units >= col {
+                    return start.map(|s| &line[s..i]);
+                }
+                start = None;
+            }
+            units += ch.len_utf16() as u32;
+        }
+        if units < col {
+            return None;
+        }
+        start.map(|s| &line[s..])
+    }
+}
+
+fn identifier_char(ch: char) -> bool {
+    ch == '_' || ch.is_alphanumeric()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_uses_utf16_and_whole_identifiers() {
+        let line = "🧭 pre_name name_suffix name()";
+        let pos = SymbolCoordinateBridge::fallback_text_scan(line, "name").unwrap();
+        assert_eq!(
+            pos.1 as usize,
+            "🧭 pre_name name_suffix ".encode_utf16().count()
+        );
+        assert_eq!(
+            SymbolCoordinateBridge::identifier_at(line, pos),
+            Some("name")
+        );
+        assert_eq!(
+            SymbolCoordinateBridge::identifier_at(line, (0, 5)),
+            Some("pre_name")
+        );
+        assert_eq!(SymbolCoordinateBridge::identifier_at(line, (0, 0)), None);
+        assert_eq!(SymbolCoordinateBridge::identifier_at(line, (1, 0)), None);
+    }
 
     #[test]
     fn test_tree_sitter_coordinate_bridge() {

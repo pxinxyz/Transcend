@@ -33,14 +33,10 @@ impl<'a> SymbolMatch<'a> {
         {
             return false;
         }
-        if self.qualified_name == query
+        self.qualified_name == query
             || self.qualified_name == query_norm
             || self.symbol.name == query
             || self.aliases.iter().any(|a| a == query || a == query_norm)
-        {
-            return true;
-        }
-        false
     }
 
     pub(crate) fn matches_case_insensitive(
@@ -54,17 +50,13 @@ impl<'a> SymbolMatch<'a> {
         {
             return false;
         }
-        if self.qualified_name.to_lowercase() == query_lower
-            || self.qualified_name.to_lowercase() == query_norm_lower
+        let matches_name = |name: &str| {
+            let lower = name.to_lowercase();
+            lower == query_lower || lower == query_norm_lower
+        };
+        matches_name(&self.qualified_name)
             || self.symbol.name.to_lowercase() == query_lower
-            || self
-                .aliases
-                .iter()
-                .any(|a| a.to_lowercase() == query_lower || a.to_lowercase() == query_norm_lower)
-        {
-            return true;
-        }
-        false
+            || self.aliases.iter().any(|alias| matches_name(alias))
     }
 
     pub(crate) fn matches_partial(
@@ -77,16 +69,12 @@ impl<'a> SymbolMatch<'a> {
         {
             return false;
         }
-        if self.symbol.name.to_lowercase().contains(query_lower)
+        self.symbol.name.to_lowercase().contains(query_lower)
             || self.qualified_name.to_lowercase().contains(query_lower)
             || self
                 .aliases
                 .iter()
                 .any(|a| a.to_lowercase().contains(query_lower))
-        {
-            return true;
-        }
-        false
     }
 
     pub(crate) fn matches_token_casing(
@@ -417,7 +405,7 @@ impl SymbolReader {
         let total = lines.len();
 
         let before = if start_line > 1 && n > 0 {
-            let from = start_line.saturating_sub(1 + n);
+            let from = start_line.saturating_sub(1).saturating_sub(n);
             let to = start_line.saturating_sub(1);
             if from < to && from < total {
                 let slice = &lines[from..to.min(total)];
@@ -431,7 +419,7 @@ impl SymbolReader {
 
         let after = if end_line < total && n > 0 {
             let from = end_line;
-            let to = (end_line + n).min(total);
+            let to = end_line.saturating_add(n).min(total);
             if from < to {
                 let slice = &lines[from..to];
                 Some(slice.join("\n"))

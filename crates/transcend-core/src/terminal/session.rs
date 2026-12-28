@@ -67,14 +67,27 @@ impl TerminalSession {
 
     /// Read incremental output from cursor offset, applying terminal normalization.
     pub fn read(&self, from_cursor: usize, max_bytes: usize) -> (String, usize, bool, Option<i32>) {
+        self.read_projected(from_cursor, max_bytes, max_bytes)
+    }
+
+    pub(super) fn read_finished(&self, max_bytes: usize) -> (String, usize, bool, Option<i32>) {
+        self.read_projected(0, usize::MAX, max_bytes)
+    }
+
+    fn read_projected(
+        &self,
+        from_cursor: usize,
+        raw_limit: usize,
+        max_bytes: usize,
+    ) -> (String, usize, bool, Option<i32>) {
         self.touch();
-        let (raw_chunk, next_cursor, truncated_raw, _) = {
+        let (raw_chunk, next_cursor, truncated_raw, dropped) = {
             let buf = self.buffer.lock().unwrap();
-            buf.read_from(from_cursor, max_bytes)
+            buf.read_from(from_cursor, raw_limit)
         };
 
         let (normalized_text, truncated_proj) = TerminalProjection::project(&raw_chunk, max_bytes);
-        let truncated = truncated_raw || truncated_proj;
+        let truncated = dropped != 0 || truncated_raw || truncated_proj;
         let exit_code = self.transport.exit_code();
 
         (normalized_text, next_cursor, truncated, exit_code)

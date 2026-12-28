@@ -335,19 +335,16 @@ pub fn find_executable(executable: &str) -> Option<PathBuf> {
     let dirs = search_directories();
 
     for dir in dirs {
+        #[cfg(windows)]
+        for ext in &extensions {
+            let with_ext = dir.join(format!("{executable}{ext}"));
+            if with_ext.is_file() {
+                return std::path::absolute(with_ext).ok();
+            }
+        }
         let direct = dir.join(executable);
         if direct.is_file() {
-            return Some(direct);
-        }
-
-        #[cfg(windows)]
-        {
-            for ext in &extensions {
-                let with_ext = dir.join(format!("{executable}{ext}"));
-                if with_ext.is_file() {
-                    return Some(with_ext);
-                }
-            }
+            return std::path::absolute(direct).ok();
         }
     }
 

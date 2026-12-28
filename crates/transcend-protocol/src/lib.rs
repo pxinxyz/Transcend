@@ -33,6 +33,11 @@ pub struct SearchRequest {
 pub struct SearchOptions {
     /// Glob or file extension filter (e.g. "*.rs").
     pub file_pattern: Option<String>,
+    #[schemars(
+        description = "Treat the pattern as literal text, including regex punctuation. Defaults to false."
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub literal: Option<bool>,
     /// Case-sensitive matching. Defaults to false.
     pub case_sensitive: Option<bool>,
     /// Maximum line matches returned across all files. Defaults to 50.
@@ -184,7 +189,9 @@ pub struct PathEntry {
 /// Response returned by a file discovery operation.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct FindResponse {
-    /// Total number of matched files/directories before budget capping.
+    #[schemars(
+        description = "Matched entries before output limits. At the 500000 entry traversal limit this is a lower bound."
+    )]
     pub total_count: usize,
     /// Matched file entries relative to search root (capped by max_results and max_per_dir).
     pub entries: Vec<PathEntry>,
@@ -485,10 +492,14 @@ pub struct PatchRequest {
     /// Occurrence index if multiple symbols share the name (0-based, default: 0).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_occurrence: Option<usize>,
-    /// Explicit source coordinate span to replace.
+    #[schemars(
+        description = "Use zero-based UTF-8 byte offsets, with an exclusive end. Equal offsets specify an insertion point."
+    )]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_span: Option<SourceSpan>,
-    /// Literal needle string to find and replace (if not targeting symbol or span).
+    #[schemars(
+        description = "Non-empty literal text. For repeated matches, specify a zero-based target_occurrence."
+    )]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_text: Option<String>,
     /// In-memory code buffer (for unsaved buffer testing).
@@ -549,7 +560,9 @@ pub struct PatchResponse {
 pub struct BatchPatchRequest {
     /// Ordered list of patch requests across files.
     pub patches: Vec<PatchRequest>,
-    /// Validate all modified ASTs with Tree-sitter before modifying any file on disk. Defaults to true.
+    #[schemars(
+        description = "Check final files before writing. Overrides per-edit settings. If omitted, each file is checked unless all its edits opt out."
+    )]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub validate_ast: Option<bool>,
     /// If true, performs validation and diff calculation without writing to disk.

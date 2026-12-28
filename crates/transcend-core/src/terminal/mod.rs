@@ -149,7 +149,7 @@ impl TerminalEngine {
 
         if exited {
             // Process exited within timeout window
-            let (output, cursor, truncated, exit_code) = session.read(0, max_output_bytes);
+            let (output, cursor, truncated, exit_code) = session.read_finished(max_output_bytes);
             Ok(ExecResponse {
                 status: ExecStatus::Exited,
                 exit_code,
@@ -177,13 +177,9 @@ impl TerminalEngine {
                     })
                 }
                 TimeoutAction::Kill => {
-                    // Kill first, then drain through `read` so the caller's byte budget and
-                    // the truncation flag are honoured. `session.kill()` alone returns a
-                    // hard-coded 65536-byte projection and cannot report that it truncated
-                    // anything, which is exactly backwards on this path: a timeout that has
-                    // to be killed is the case where output is largest.
-                    session.kill().await;
-                    let (output, cursor, truncated, exit_code) = session.read(0, max_output_bytes);
+                    session.transport.kill().await;
+                    let (output, cursor, truncated, exit_code) =
+                        session.read_finished(max_output_bytes);
                     Ok(ExecResponse {
                         status: ExecStatus::Exited,
                         exit_code: exit_code.or(Some(137)),
@@ -220,17 +216,27 @@ impl TerminalEngine {
             let deadline = Instant::now() + Duration::from_millis(wait_ms);
             let mut matched = false;
             let mut process_ended = false;
-            while Instant::now() < deadline {
-                let (peek_output, _, _, _) = session.read(from_cursor, usize::MAX);
-                if peek_output.contains(pattern) {
-                    matched = true;
-                    break;
+            let mut checked_cursor = None;
+            loop {
+                let running = session.is_running();
+                let cursor = session.buffer.lock().unwrap().write_cursor();
+                if checked_cursor != Some(cursor) {
+                    let (peek_output, _, _, _) = session.read(from_cursor, usize::MAX);
+                    if peek_output.contains(pattern) {
+                        matched = true;
+                        break;
+                    }
+                    checked_cursor = Some(cursor);
                 }
-                if !session.is_running() {
+                if !running {
                     process_ended = true;
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                tokio::time::sleep(remaining.min(Duration::from_millis(50))).await;
             }
 
             // A caller asking to await a pattern is waiting for a condition to hold. When it
@@ -515,6 +521,38 @@ mod tests {
     use transcend_protocol::{
         ExecStatus, ExecTransport, TerminalKillRequest, TerminalReadRequest, TimeoutAction,
     };
+
+    #[tokio::test]
+    async fn completed_pipe_returns_tail_inside_byte_limit() {
+        let response = TerminalEngine::new()
+            .exec(&ExecRequest {
+                command: format!("echo HEAD{}FINAL_MESSAGE", "x".repeat(3000)),
+                transport: Some(ExecTransport::Pipe),
+                timeout_ms: Some(5000),
+                max_output_bytes: Some(160),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.exit_code, Some(0));
+        assert!(response.truncated && response.output.len() <= 160);
+        assert!(response.output.contains("HEAD"));
+        assert!(response.output.contains("FINAL_MESSAGE"));
+    }
+
+    #[tokio::test]
+    async fn pty_preserves_nonzero_exit_status() {
+        let result = TerminalEngine::new()
+            .exec(&ExecRequest {
+                command: "exit 7".to_owned(),
+                transport: Some(ExecTransport::Pty),
+                timeout_ms: Some(5000),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.exit_code, Some(7));
+    }
 
     #[tokio::test]
     async fn test_terminal_exec_one_shot_pipe() {

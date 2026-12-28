@@ -18,6 +18,7 @@ impl GitEngine {
             .arg("status")
             .arg("--porcelain=v2")
             .arg("--branch")
+            .arg("-z")
             .current_dir(target_dir)
             .output()
         {
@@ -82,13 +83,15 @@ impl GitEngine {
         let mut untracked = Vec::new();
         let mut conflicted = Vec::new();
 
-        for line in output.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-
-            if let Some(rest) = trimmed.strip_prefix("# branch.") {
+        let nul = output.contains('\0');
+        let mut records = output.split(if nul { '\0' } else { '\n' });
+        while let Some(line) = records.next() {
+            let line = if nul {
+                line
+            } else {
+                line.strip_suffix('\r').unwrap_or(line)
+            };
+            if let Some(rest) = line.strip_prefix("# branch.") {
                 if let Some(b) = rest.strip_prefix("head ") {
                     branch = b.to_string();
                 } else if let Some(u) = rest.strip_prefix("upstream ") {
@@ -106,100 +109,46 @@ impl GitEngine {
                 continue;
             }
 
-            let mut parts = trimmed.split_whitespace();
-            let entry_type = match parts.next() {
-                Some(t) => t,
-                None => continue,
+            let Some((kind, rest)) = line.split_once(' ') else {
+                continue;
             };
-
-            match entry_type {
-                "1" => {
-                    // Ordinary change:
-                    // 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>
-                    let xy = parts.next().unwrap_or("..");
-                    // Path is after the first 8 whitespace-separated tokens
-                    let path = trimmed
-                        .split_whitespace()
-                        .skip(8)
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    if path.is_empty() {
-                        continue;
-                    }
-
-                    let x = xy.chars().next().unwrap_or('.');
-                    let y = xy.chars().nth(1).unwrap_or('.');
-
-                    if let Some(status) = Self::char_to_status(x) {
-                        staged.push(GitFileEntry {
-                            path: path.clone(),
-                            status,
-                            original_path: None,
-                        });
-                    }
-
-                    if let Some(status) = Self::char_to_status(y) {
-                        unstaged.push(GitFileEntry {
-                            path,
-                            status,
-                            original_path: None,
-                        });
-                    }
-                }
+            let (path, original_path) = match kind {
+                "1" => (rest.splitn(8, ' ').nth(7), None),
                 "2" => {
-                    // Renamed or copied change:
-                    // 2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path><sep><origPath>
-                    let xy = parts.next().unwrap_or("..");
-                    let x = xy.chars().next().unwrap_or('.');
-                    let y = xy.chars().nth(1).unwrap_or('.');
-
-                    let path_part = line.split('\t').collect::<Vec<_>>();
-                    let (path, orig_path) = if path_part.len() >= 2 {
-                        let p = path_part[0]
-                            .split_whitespace()
-                            .last()
-                            .unwrap_or("")
-                            .to_string();
-                        let orig = path_part[1].to_string();
-                        (p, Some(orig))
-                    } else {
-                        (
-                            trimmed.split_whitespace().last().unwrap_or("").to_string(),
-                            None,
-                        )
+                    let Some(names) = rest.splitn(9, ' ').nth(8) else {
+                        continue;
                     };
-
-                    if let Some(status) = Self::char_to_status(x) {
-                        staged.push(GitFileEntry {
-                            path: path.clone(),
-                            status,
-                            original_path: orig_path.clone(),
-                        });
-                    }
-
-                    if let Some(status) = Self::char_to_status(y) {
-                        unstaged.push(GitFileEntry {
-                            path,
-                            status,
-                            original_path: orig_path,
-                        });
+                    if nul {
+                        (Some(names), records.next())
+                    } else if let Some((path, original)) = names.split_once('\t') {
+                        (Some(path), Some(original))
+                    } else {
+                        (Some(names), None)
                     }
                 }
                 "u" => {
-                    // Unmerged / conflict:
-                    let path = trimmed.split_whitespace().last().unwrap_or("").to_string();
-                    if !path.is_empty() {
-                        conflicted.push(path);
+                    if let Some(path) = rest.splitn(10, ' ').nth(9).filter(|p| !p.is_empty()) {
+                        conflicted.push(path.to_owned());
                     }
+                    continue;
                 }
-                "?" => {
-                    // Untracked:
-                    let path = trimmed.strip_prefix("? ").unwrap_or("").trim().to_string();
-                    if !path.is_empty() {
-                        untracked.push(path);
-                    }
+                "?" if !rest.is_empty() => {
+                    untracked.push(rest.to_owned());
+                    continue;
                 }
-                _ => {}
+                _ => continue,
+            };
+            let Some(path) = path.filter(|p| !p.is_empty()) else {
+                continue;
+            };
+            for (code, entries) in rest.chars().zip([&mut staged, &mut unstaged]) {
+                if let Some(status) = Self::char_to_status(code) {
+                    entries.push(GitFileEntry {
+                        path: path.to_owned(),
+                        status,
+                        original_path: original_path.map(str::to_owned),
+                    });
+                }
             }
         }
 
@@ -232,5 +181,31 @@ impl GitEngine {
             'C' => Some(GitFileStatus::Renamed),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nul_records_preserve_whitespace_and_rename_pairs() {
+        let status = GitEngine::parse_porcelain_v2(concat!(
+            "# branch.head main\0",
+            "1 MM N... a b c d e  spaced  file \0",
+            "2 RM N... a b c d e R100 new\tfile.rs\0? old\nfile.rs\0",
+            "u UU N... a b c d e f g two words.rs\0",
+            "?  café \0",
+        ))
+        .unwrap();
+        assert_eq!(status.branch, "main");
+        assert_eq!(status.staged[0].path, " spaced  file ");
+        assert_eq!(status.unstaged[1].path, "new\tfile.rs");
+        assert_eq!(
+            status.staged[1].original_path.as_deref(),
+            Some("? old\nfile.rs")
+        );
+        assert_eq!(status.conflicted, ["two words.rs"]);
+        assert_eq!(status.untracked, [" café "]);
     }
 }

@@ -113,7 +113,7 @@ impl HeuristicFallback {
             path: Some(search_root.to_string_lossy().to_string()),
             options: Some(SearchOptions {
                 case_sensitive: Some(true),
-                max_matches: Some(limit),
+                max_matches: Some(limit.saturating_add(usize::from(declaration.is_some()))),
                 ..Default::default()
             }),
         });
@@ -135,7 +135,7 @@ impl HeuristicFallback {
                                 start_line: m.line_number,
                                 start_col: 1,
                                 end_line: m.line_number,
-                                end_col: m.line_text.len() + 1,
+                                end_col: m.line_text.chars().count() + 1,
                                 start_byte: 0,
                                 end_byte: 0,
                             },
@@ -144,12 +144,14 @@ impl HeuristicFallback {
                     }
                 }
 
+                let truncated = search_res.truncated || references.len() > limit;
+                references.truncate(limit);
                 LspReferencesResponse {
                     // Report the post-filter count so total_found cannot claim more
                     // references than `references` actually contains.
                     total_found: references.len(),
                     references,
-                    truncated: search_res.truncated,
+                    truncated,
                     engine: "tree-sitter:heuristic".to_string(),
                 }
             }

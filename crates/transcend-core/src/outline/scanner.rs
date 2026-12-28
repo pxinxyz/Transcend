@@ -208,14 +208,6 @@ impl OutlineScanner {
                 Self::prune_depth(&mut file_outline.symbols, 1, max_d);
             }
 
-            let total_syms = Self::count_symbols(&file_outline.symbols);
-            let mut summary = OutlineSummary {
-                total_files: 1,
-                total_symbols: total_syms,
-                ..Default::default()
-            };
-            Self::accumulate_summary(&file_outline, &mut summary);
-
             if options.format == Some(OutlineFormat::Skeleton) {
                 let skel = super::skeleton::SkeletonRenderer::render(
                     &file_outline.symbols,
@@ -230,7 +222,7 @@ impl OutlineScanner {
                 Self::apply_budget(vec![file_outline], max_symbols, options.max_output_bytes);
 
             return Ok(OutlineResponse {
-                summary,
+                summary: Self::summary(&files),
                 files,
                 truncated,
             });
@@ -283,10 +275,7 @@ impl OutlineScanner {
                         {
                             continue;
                         }
-                        // Only the first `max_files * 2` become candidates; more than that means
-                        // the file budget is binding and the response must say so. The walk stops
-                        // here rather than traversing a whole tree for files it will not read.
-                        if candidate_files.len() < max_files * 2 {
+                        if candidate_files.len() < max_files {
                             candidate_files.push(path.to_path_buf());
                         } else {
                             file_budget_hit = true;
@@ -297,12 +286,9 @@ impl OutlineScanner {
             }
         }
 
-        let candidate_count = candidate_files.len();
-
         let mut file_outlines = Vec::new();
-        let mut summary = OutlineSummary::default();
 
-        for file_path in candidate_files.into_iter().take(max_files) {
+        for file_path in candidate_files {
             let lang = match SupportedLang::from_path(&file_path) {
                 Some(l) => l,
                 None => continue,
@@ -321,34 +307,13 @@ impl OutlineScanner {
                 continue;
             }
 
-            let rel_path = file_path
-                .strip_prefix(target_path)
-                .unwrap_or(&file_path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            // FileOutline.file is reported relative to the outline root, so that a directory
-            // root yields `sub/deep.rs` rather than an absolute path. When the root IS the
-            // file there is no relative form except the file's own name; falling back to the
-            // absolute path (as this did) made `outline` the only tool reporting an absolute
-            // path for a file root, while `search` and `find_symbol` reported `root.rs`.
-            let display_path = if rel_path.is_empty() {
-                file_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_else(|| file_path.to_string_lossy().replace('\\', "/"))
-            } else {
-                rel_path
-            };
-
+            let display_path = crate::traversal::relative_path(target_path, &file_path);
             let mut outline = Self::parse_bytes(&display_path, &bytes, &lang, &options)?;
 
             // Depth pruning
             if let Some(max_d) = options.max_depth {
                 Self::prune_depth(&mut outline.symbols, 1, max_d);
             }
-
-            Self::accumulate_summary(&outline, &mut summary);
-            summary.total_files += 1;
 
             if options.format == Some(OutlineFormat::Skeleton) {
                 let skel = super::skeleton::SkeletonRenderer::render(
@@ -363,37 +328,11 @@ impl OutlineScanner {
             file_outlines.push(outline);
         }
 
-        // Both counters describe what was ANALYSED, which is the question this summary exists
-        // to answer, and they are consistent with each other. An attempt to widen
-        // `total_files` to every discovered file while `total_symbols` still counted only the
-        // parsed ones produced an impossible census -- eight files containing two symbols.
-        //
-        // A caller wanting the size of the tree has `truncated`: when the file budget dropped
-        // files, that flag is set, which is the honest signal. `summary.total_files` already
-        // accumulated inside the loop above.
-        // More candidates were collected than will be parsed, so files were dropped.
-        if candidate_count > max_files {
-            file_budget_hit = true;
-        }
-
         let (files, truncated) =
             Self::apply_budget(file_outlines, max_symbols, options.max_output_bytes);
 
-        // Count what the response actually carries, so the summary describes the result rather
-        // than a stage along the way.
-        //
-        // Both counters previously reported different stages depending on which cap bit:
-        // `total_symbols` counted every symbol parsed before `apply_budget` ran, while
-        // `total_files` counted files after the `take(max_files)` but before the same budget.
-        // The same field therefore meant "everything analysed" or "everything returned"
-        // depending on the caller's caps, and a census taken from it could not be trusted.
-        // `truncated` is the flag that says whether the result is partial; the counters now
-        // consistently describe what came back.
-        summary.total_files = files.len();
-        summary.total_symbols = files.iter().map(|f| Self::count_symbols(&f.symbols)).sum();
-
         Ok(OutlineResponse {
-            summary,
+            summary: Self::summary(&files),
             files,
             // `truncated` is documented as "capped by symbol or file budget", so the
             // file-budget signal has to be folded in here: apply_budget only inspects the
@@ -445,6 +384,9 @@ impl OutlineScanner {
         // yields the same result through this pass rather than being filtered twice
         // differently.
         Self::apply_symbol_filters(&mut symbols, options);
+        if !source.is_ascii() {
+            Self::character_columns(&mut symbols, source);
+        }
 
         Ok(FileOutline {
             file: display_path.to_string(),
@@ -453,6 +395,23 @@ impl OutlineScanner {
             symbols,
             skeleton: None,
         })
+    }
+
+    fn character_columns(symbols: &mut [Symbol], source: &[u8]) {
+        let column = |offset: usize, byte_column: usize| {
+            let Some(line) =
+                source.get(offset.saturating_sub(byte_column.saturating_sub(1))..offset)
+            else {
+                return byte_column;
+            };
+            String::from_utf8_lossy(line).chars().count() + 1
+        };
+        for symbol in symbols {
+            let span = &mut symbol.span;
+            span.start_col = column(span.start_byte, span.start_col);
+            span.end_col = column(span.end_byte, span.end_col);
+            Self::character_columns(&mut symbol.children, source);
+        }
     }
 
     /// Recursively drop symbols excluded by `symbol_kinds` or `exported_only`.
@@ -472,10 +431,7 @@ impl OutlineScanner {
         {
             return false;
         }
-        if options.exported_only == Some(true) && sym.visibility.is_none() {
-            return false;
-        }
-        true
+        options.exported_only != Some(true) || sym.visibility.is_some()
     }
 
     fn prune_depth(symbols: &mut [Symbol], current_depth: usize, max_depth: usize) {
@@ -496,6 +452,18 @@ impl OutlineScanner {
             count += Self::count_symbols(&s.children);
         }
         count
+    }
+
+    fn summary(files: &[FileOutline]) -> OutlineSummary {
+        let mut summary = OutlineSummary {
+            total_files: files.len(),
+            ..Default::default()
+        };
+        for file in files {
+            Self::accumulate_summary(file, &mut summary);
+        }
+        summary.total_symbols = summary.kind_breakdown.values().sum();
+        summary
     }
 
     fn accumulate_summary(outline: &FileOutline, summary: &mut OutlineSummary) {
@@ -520,6 +488,11 @@ impl OutlineScanner {
         max_symbols: usize,
         max_output_bytes: Option<usize>,
     ) -> (Vec<FileOutline>, bool) {
+        let size = |sym: &Symbol| {
+            max_output_bytes.map_or(0, |_| {
+                serde_json::to_vec(sym).map_or(usize::MAX, |v| v.len())
+            })
+        };
         let mut symbols_remaining = max_symbols;
         let mut bytes_remaining = max_output_bytes.unwrap_or(usize::MAX);
         let mut budgeted_outlines = Vec::new();
@@ -575,7 +548,7 @@ impl OutlineScanner {
                 }
 
                 let cost = 1 + Self::count_symbols(&sym.children);
-                let sym_bytes = serde_json::to_vec(&sym).map(|v| v.len()).unwrap_or(150);
+                let sym_bytes = size(&sym);
 
                 if cost <= symbols_remaining && sym_bytes <= bytes_remaining {
                     symbols_remaining -= cost;
@@ -586,8 +559,7 @@ impl OutlineScanner {
                     if symbols_remaining > 0 {
                         let mut trimmed = sym;
                         trimmed.children.clear();
-                        let trimmed_bytes =
-                            serde_json::to_vec(&trimmed).map(|v| v.len()).unwrap_or(80);
+                        let trimmed_bytes = size(&trimmed);
                         if trimmed_bytes <= bytes_remaining {
                             symbols_remaining -= 1;
                             bytes_remaining = bytes_remaining.saturating_sub(trimmed_bytes);

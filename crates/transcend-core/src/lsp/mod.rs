@@ -48,6 +48,54 @@ impl LspEngine {
         }
     }
 
+    async fn target(
+        path: &Path,
+        symbol: Option<String>,
+        line: Option<usize>,
+        character: Option<usize>,
+    ) -> Result<(Option<(u32, u32)>, Option<String>), CoreError> {
+        let file = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let content = fs::read_to_string(&file).unwrap_or_default();
+            let position = SymbolCoordinateBridge::resolve_position(
+                &file,
+                &content,
+                symbol.as_deref(),
+                line,
+                character,
+            )
+            .ok();
+            let name = symbol
+                .filter(|s| !s.rsplit("::").next().unwrap_or_default().trim().is_empty())
+                .or_else(|| {
+                    position.and_then(|pos| {
+                        SymbolCoordinateBridge::identifier_at(&content, pos).map(str::to_owned)
+                    })
+                });
+            (position, name)
+        })
+        .await
+        .map_err(|e| CoreError::General(e.to_string()))
+    }
+
+    async fn fallback<T: Send + 'static>(
+        engine: &NativeEngine,
+        path: &Path,
+        name: Option<String>,
+        operation: impl FnOnce(&NativeEngine, &Path, &str) -> T + Send + 'static,
+    ) -> Result<T, CoreError> {
+        let name = name.ok_or_else(|| {
+            CoreError::InvalidInput(
+                "Provide a symbol or a position on an identifier for the heuristic fallback".into(),
+            )
+        })?;
+        let engine = engine.clone();
+        let file = path.to_owned();
+        tokio::task::spawn_blocking(move || operation(&engine, &file, &name))
+            .await
+            .map_err(|e| CoreError::General(e.to_string()))
+    }
+
     /// Go to compiler-resolved definition, falling back to Tree-sitter heuristic.
     pub async fn goto_definition(
         &self,
@@ -55,22 +103,13 @@ impl LspEngine {
         req: &LspDefinitionRequest,
     ) -> Result<LspDefinitionResponse, CoreError> {
         let file_path = Path::new(&req.path);
-        let content = fs::read_to_string(file_path).unwrap_or_default();
+        let (pos, name) =
+            Self::target(file_path, req.symbol.clone(), req.line, req.character).await?;
 
-        // 1. Resolve coordinates via Tree-sitter
-        let pos = SymbolCoordinateBridge::resolve_position(
-            file_path,
-            &content,
-            req.symbol.as_deref(),
-            req.line,
-            req.character,
-        );
-
-        // 2. Check if a language server session can be obtained
-        if let Ok(Some((session, profile))) = self.pool.get_or_spawn(file_path).await
-            && let Ok((line_0, col_0)) = pos
+        if let Some((line_0, col_0)) = pos
+            && let Ok(Some((session, _))) = self.pool.get_or_spawn(file_path).await
         {
-            let engine_label = format!("lsp:{}", profile.binary_candidates[0]);
+            let engine_label = format!("lsp:{}", session.binary_name);
 
             // First attempt: on a warm server this is the only one.
             if let Ok(targets) = session.goto_definition(file_path, line_0, col_0).await
@@ -87,7 +126,10 @@ impl LspEngine {
             // bounded window so the first query after a fresh clone still gets compiler
             // precision instead of silently degrading to the textual heuristic.
             let deadline = tokio::time::Instant::now() + COLD_START_GRACE;
-            while !session.is_warmed() && tokio::time::Instant::now() < deadline {
+            while !session.is_closed()
+                && !session.is_warmed()
+                && tokio::time::Instant::now() < deadline
+            {
                 tokio::time::sleep(COLD_START_POLL_INTERVAL).await;
                 if let Ok(targets) = session.goto_definition(file_path, line_0, col_0).await
                     && !targets.is_empty()
@@ -101,9 +143,7 @@ impl LspEngine {
         }
 
         // 3. Fallback to Tree-sitter heuristic
-        let sym_name = req.symbol.as_deref().unwrap_or("symbol");
-        let fallback = HeuristicFallback::goto_definition(engine, file_path, sym_name);
-        Ok(fallback)
+        Self::fallback(engine, file_path, name, HeuristicFallback::goto_definition).await
     }
 
     /// Find compiler-resolved references and call sites across the workspace.
@@ -113,20 +153,13 @@ impl LspEngine {
         req: &LspReferencesRequest,
     ) -> Result<LspReferencesResponse, CoreError> {
         let file_path = Path::new(&req.path);
-        let content = fs::read_to_string(file_path).unwrap_or_default();
         let limit = req.limit.unwrap_or(50);
         let include_decl = req.include_declaration.unwrap_or(false);
+        let (pos, name) =
+            Self::target(file_path, req.symbol.clone(), req.line, req.character).await?;
 
-        let pos = SymbolCoordinateBridge::resolve_position(
-            file_path,
-            &content,
-            req.symbol.as_deref(),
-            req.line,
-            req.character,
-        );
-
-        if let Ok(Some((session, profile))) = self.pool.get_or_spawn(file_path).await
-            && let Ok((line_0, col_0)) = pos
+        if let Some((line_0, col_0)) = pos
+            && let Ok(Some((session, _))) = self.pool.get_or_spawn(file_path).await
             && let Ok((references, total_found, truncated)) = session
                 .find_references(file_path, line_0, col_0, include_decl, limit)
                 .await
@@ -136,14 +169,14 @@ impl LspEngine {
                 total_found,
                 references,
                 truncated,
-                engine: format!("lsp:{}", profile.binary_candidates[0]),
+                engine: format!("lsp:{}", session.binary_name),
             });
         }
 
-        let sym_name = req.symbol.as_deref().unwrap_or("");
-        let fallback =
-            HeuristicFallback::find_references(engine, file_path, sym_name, include_decl, limit);
-        Ok(fallback)
+        Self::fallback(engine, file_path, name, move |engine, path, name| {
+            HeuristicFallback::find_references(engine, path, name, include_decl, limit)
+        })
+        .await
     }
 
     /// Inspect inferred type signature and documentation.
@@ -153,18 +186,11 @@ impl LspEngine {
         req: &LspHoverRequest,
     ) -> Result<LspHoverResponse, CoreError> {
         let file_path = Path::new(&req.path);
-        let content = fs::read_to_string(file_path).unwrap_or_default();
+        let (pos, name) =
+            Self::target(file_path, req.symbol.clone(), req.line, req.character).await?;
 
-        let pos = SymbolCoordinateBridge::resolve_position(
-            file_path,
-            &content,
-            req.symbol.as_deref(),
-            req.line,
-            req.character,
-        );
-
-        if let Ok(Some((session, profile))) = self.pool.get_or_spawn(file_path).await
-            && let Ok((line_0, col_0)) = pos
+        if let Some((line_0, col_0)) = pos
+            && let Ok(Some((session, _))) = self.pool.get_or_spawn(file_path).await
             && let Ok((signature, documentation, span)) =
                 session.hover(file_path, line_0, col_0).await
             && (signature.is_some() || documentation.is_some())
@@ -173,13 +199,11 @@ impl LspEngine {
                 signature,
                 documentation,
                 span,
-                engine: format!("lsp:{}", profile.binary_candidates[0]),
+                engine: format!("lsp:{}", session.binary_name),
             });
         }
 
-        let sym_name = req.symbol.as_deref().unwrap_or("");
-        let fallback = HeuristicFallback::hover(engine, file_path, sym_name);
-        Ok(fallback)
+        Self::fallback(engine, file_path, name, HeuristicFallback::hover).await
     }
 
     /// Retrieve active compiler diagnostics for file or workspace.

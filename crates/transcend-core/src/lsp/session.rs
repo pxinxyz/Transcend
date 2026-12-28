@@ -34,8 +34,10 @@ type DiagnosticsCache = Arc<RwLock<HashMap<String, Vec<LspDiagnosticItem>>>>;
 pub struct LspSession {
     workspace_root: PathBuf,
     language_id: String,
+    pub(super) binary_name: String,
     outgoing_tx: mpsc::UnboundedSender<Vec<u8>>,
     pending_requests: PendingRequests,
+    closed: Arc<AtomicBool>,
     diagnostics_cache: DiagnosticsCache,
     open_documents: Arc<Mutex<HashMap<String, (std::time::SystemTime, i32)>>>,
     req_counter: AtomicU64,
@@ -54,10 +56,13 @@ pub struct LspSession {
 const COLD_START_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Milliseconds since an arbitrary process-local epoch.
-fn now_millis() -> u64 {
+fn epoch() -> std::time::Instant {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let start = START.get_or_init(std::time::Instant::now);
-    start.elapsed().as_millis() as u64
+    *START.get_or_init(std::time::Instant::now)
+}
+
+fn now_millis() -> u64 {
+    epoch().elapsed().as_millis() as u64
 }
 
 impl LspSession {
@@ -69,9 +74,11 @@ impl LspSession {
     /// Instant of the last recorded use, for idle-reclaim decisions.
     pub fn last_used(&self) -> std::time::Instant {
         let millis = self.last_used_millis.load(Ordering::Relaxed);
-        std::time::Instant::now()
-            .checked_sub(Duration::from_millis(millis))
-            .unwrap_or_else(std::time::Instant::now)
+        epoch() + Duration::from_millis(millis)
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire) || self.outgoing_tx.is_closed()
     }
 
     /// Ask the language server to exit, then drop the child.
@@ -85,10 +92,16 @@ impl LspSession {
 
     /// Spawn a new language server session and perform the initial LSP handshake.
     pub async fn spawn(
-        binary_path: &str,
+        binary_path: impl AsRef<Path>,
         profile: &LspServerProfile,
         workspace_root: PathBuf,
     ) -> Result<Arc<Self>, String> {
+        let binary_path = binary_path.as_ref();
+        let binary_name = binary_path
+            .file_stem()
+            .unwrap_or(binary_path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
         let mut cmd = Command::new(binary_path);
         cmd.args(profile.args)
             .current_dir(&workspace_root)
@@ -97,9 +110,12 @@ impl LspSession {
             .stderr(Stdio::null())
             .kill_on_drop(true);
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to spawn language server '{binary_path}': {e}"))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            format!(
+                "Failed to spawn language server '{}': {e}",
+                binary_path.display()
+            )
+        })?;
 
         let mut stdin = child
             .stdin
@@ -115,10 +131,16 @@ impl LspSession {
         let diagnostics_cache = Arc::new(RwLock::new(HashMap::new()));
         let open_documents = Arc::new(Mutex::new(HashMap::new()));
 
+        let closed = Arc::new(AtomicBool::new(false));
+        let writer_pending = Arc::clone(&pending_requests);
+        let writer_closed = Arc::clone(&closed);
+
         // Background stdin writer task
         tokio::spawn(async move {
             while let Some(msg_bytes) = outgoing_rx.recv().await {
                 if stdin.write_all(&msg_bytes).await.is_err() || stdin.flush().await.is_err() {
+                    writer_closed.store(true, Ordering::Release);
+                    writer_pending.lock().await.clear();
                     break;
                 }
             }
@@ -127,19 +149,40 @@ impl LspSession {
         // Background stdout reader task
         let pending_clone = Arc::clone(&pending_requests);
         let diags_clone = Arc::clone(&diagnostics_cache);
+        let reader_closed = Arc::clone(&closed);
+        let replies = outgoing_tx.downgrade();
 
         tokio::spawn(async move {
             let mut reader = LspMessageReader::new();
             let mut buf = [0u8; 8192];
 
-            loop {
+            'read: loop {
                 match stdout.read(&mut buf).await {
                     Ok(0) => break, // EOF
                     Ok(n) => {
                         reader.feed(&buf[..n]);
-                        while let Ok(Some(msg)) = reader.next_message() {
-                            // 1. Check if response to a pending request
-                            if let Some(id) = msg.get("id").and_then(|id| id.as_u64()) {
+                        loop {
+                            let msg = match reader.next_message() {
+                                Ok(Some(msg)) => msg,
+                                Ok(None) => break,
+                                Err(error) => {
+                                    tracing::warn!(%error, "Invalid LSP frame");
+                                    break 'read;
+                                }
+                            };
+                            if msg.get("method").is_some()
+                                && let Some(id) = msg.get("id")
+                            {
+                                let response = serde_json::json!({
+                                    "jsonrpc":"2.0", "id": id,
+                                    "error": {"code":-32601,"message":"Method not supported"}
+                                });
+                                if let Some(tx) = replies.upgrade()
+                                    && let Ok(frame) = format_lsp_message(&response)
+                                {
+                                    let _ = tx.send(frame);
+                                }
+                            } else if let Some(id) = msg.get("id").and_then(|id| id.as_u64()) {
                                 let mut pending = pending_clone.lock().await;
                                 if let Some(tx) = pending.remove(&id) {
                                     if let Some(err) = msg.get("error") {
@@ -251,13 +294,17 @@ impl LspSession {
                     Err(_) => break,
                 }
             }
+            reader_closed.store(true, Ordering::Release);
+            pending_clone.lock().await.clear();
         });
 
         let session = Arc::new(Self {
             workspace_root: workspace_root.clone(),
             language_id: profile.language_id.to_string(),
+            binary_name,
             outgoing_tx,
             pending_requests,
+            closed,
             diagnostics_cache,
             open_documents,
             req_counter: AtomicU64::new(1),
@@ -306,17 +353,18 @@ impl LspSession {
         let id = self.req_counter.fetch_add(1, Ordering::SeqCst);
         let (rx_tx, rx) = oneshot::channel();
 
-        {
-            let mut pending = self.pending_requests.lock().await;
-            pending.insert(id, rx_tx);
-        }
-
         let req = make_request(id, method, params);
         let framed = format_lsp_message(&req).map_err(|e| e.to_string())?;
-
-        self.outgoing_tx
-            .send(framed)
-            .map_err(|e| format!("Failed to send to LSP stdin: {e}"))?;
+        {
+            let mut pending = self.pending_requests.lock().await;
+            if self.is_closed() {
+                return Err("LSP session closed".into());
+            }
+            self.outgoing_tx
+                .send(framed)
+                .map_err(|e| format!("Failed to send to LSP stdin: {e}"))?;
+            pending.insert(id, rx_tx);
+        }
 
         match tokio::time::timeout(timeout_dur, rx).await {
             Ok(Ok(res)) => res,
@@ -379,9 +427,7 @@ impl LspSession {
             let text = std::fs::read_to_string(file_path)
                 .map_err(|e| format!("Failed to read file {}: {e}", file_path.display()))?;
 
-            *version += 1;
-            let next_version = *version;
-            *last_mtime = current_mtime;
+            let next_version = version.saturating_add(1);
 
             let change_params = serde_json::json!({
                 "textDocument": {
@@ -394,6 +440,8 @@ impl LspSession {
             });
 
             self.send_notification("textDocument/didChange", change_params)?;
+            *version = next_version;
+            *last_mtime = current_mtime;
 
             let save_params = serde_json::json!({
                 "textDocument": { "uri": uri }
@@ -464,8 +512,10 @@ impl LspSession {
         let raw = self
             .send_semantic_request("textDocument/references", params, Duration::from_secs(10))
             .await?;
-        let result = LspDistiller::distill_references(&raw, &self.workspace_root, limit);
-        Ok(result)
+        let root = self.workspace_root.clone();
+        tokio::task::spawn_blocking(move || LspDistiller::distill_references(&raw, &root, limit))
+            .await
+            .map_err(|e| e.to_string())
     }
 
     /// Query hover for symbol or position.
@@ -556,5 +606,39 @@ impl LspSession {
             all_diags.extend(items.clone());
         }
         LspDistiller::distill_diagnostics(&all_diags, path_filter, severity_filter)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn eof_releases_initialization_before_the_handshake_deadline() {
+        let exe = std::env::current_exe().unwrap();
+        let profile = LspServerProfile {
+            language_id: "test",
+            binary_candidates: &[],
+            args: &["--list"],
+            extensions: &[],
+            root_markers: &[],
+        };
+        let spawn = LspSession::spawn(
+            exe.to_str().unwrap(),
+            &profile,
+            exe.parent().unwrap().to_owned(),
+        );
+        let response = tokio::time::timeout(Duration::from_secs(5), spawn)
+            .await
+            .expect("EOF must wake the pending request");
+        let Err(reason) = response else {
+            panic!("unexpected handshake")
+        };
+        assert!(
+            reason.contains("dropped request")
+                || reason.contains("closed")
+                || reason.contains("stdin"),
+            "{reason}"
+        );
     }
 }

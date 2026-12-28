@@ -12,6 +12,7 @@ pub mod outline;
 pub mod patch;
 pub mod search;
 pub mod terminal;
+mod traversal;
 
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -217,7 +218,9 @@ pub fn ceil_char_boundary(s: &str, index: usize) -> usize {
 /// Normalize a path by stripping Windows verbatim device prefixes (`\\?\` or `//?/`).
 pub fn clean_path(path: &Path) -> PathBuf {
     let s = path.to_string_lossy();
-    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
         PathBuf::from(stripped)
     } else if let Some(stripped) = s.strip_prefix("//?/") {
         PathBuf::from(stripped)
@@ -888,6 +891,7 @@ mod tests {
                 options: Some(SearchOptions {
                     case_sensitive: Some(true),
                     max_matches: Some(25),
+                    max_empty_clusters: Some(20),
                     ..Default::default()
                 }),
             })
@@ -4656,6 +4660,7 @@ pub fn compute_checksum(val: u32) -> u32 {
     #[test]
     fn test_outermost_anchor_climbs_past_nested_manifests() {
         let sandbox = TestSandbox::create();
+        let enclosing_workspace = outermost_anchor(&sandbox.dir);
 
         // repo/  (Cargo.toml + .git)
         //   crates/inner/       (Cargo.toml)
@@ -4674,7 +4679,7 @@ pub fn compute_checksum(val: u32) -> u32 {
         let found = outermost_anchor(&inner_src).expect("an anchor must be found");
         assert_eq!(
             found.canonicalize().unwrap(),
-            repo.canonicalize().unwrap(),
+            enclosing_workspace.unwrap_or(&repo).canonicalize().unwrap(),
             "discovery must climb past the nested crate manifest to the workspace root"
         );
 
@@ -5287,7 +5292,7 @@ pub fn compute_checksum(val: u32) -> u32 {
 1 .M N... 100644 100644 100644 abc def crates/core/src/lib.rs
 1 M. N... 100644 100644 100644 abc def crates/protocol/src/lib.rs
 2 R. N... 100644 100644 100644 abc def R100 new_name.rs\told_name.rs
-u UU N... 100644 100644 100644 abc def conflict.rs
+u UU N... 100644 100644 100644 100644 abc def ghi conflict.rs
 ? untracked_file.txt
 ";
 

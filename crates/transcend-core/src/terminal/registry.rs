@@ -36,12 +36,15 @@ impl TerminalRegistry {
         let registry = Self { sessions };
 
         // Background reaper task if a Tokio runtime reactor is running
-        let sessions_clone = Arc::clone(&registry.sessions);
+        let sessions = Arc::downgrade(&registry.sessions);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_secs(60));
                 loop {
                     interval.tick().await;
+                    let Some(sessions_clone) = sessions.upgrade() else {
+                        break;
+                    };
                     Self::reap_expired(
                         &sessions_clone,
                         DEFAULT_IDLE_TIMEOUT_SECS,
@@ -84,31 +87,36 @@ impl TerminalRegistry {
             .unwrap_or_default()
             .as_secs();
 
-        let mut to_kill = Vec::new();
-
-        {
-            let lock = sessions.read().await;
-            for (id, session) in lock.iter() {
-                let last_active = session.last_activity.load(Ordering::Relaxed);
-                let started_epoch = session.started_at.timestamp().max(0) as u64;
-
-                let idle_dur = now_epoch.saturating_sub(last_active);
-                let age_dur = now_epoch.saturating_sub(started_epoch);
-
-                // Reap if dead, idle for > max_idle, or older than max_age
-                if !session.is_running() || idle_dur >= max_idle_secs || age_dur >= max_age_secs {
-                    to_kill.push(id.clone());
-                }
-            }
-        }
-
-        if !to_kill.is_empty() {
+        let expired: Vec<_> = {
             let mut lock = sessions.write().await;
-            for id in to_kill {
-                if let Some(session) = lock.remove(&id) {
-                    session.kill().await;
-                }
+            lock.extract_if(|_, session| {
+                let last_active = session.last_activity.load(Ordering::Relaxed);
+                let started = session.started_at.timestamp().max(0) as u64;
+                !session.is_running()
+                    || now_epoch.saturating_sub(last_active) >= max_idle_secs
+                    || now_epoch.saturating_sub(started) >= max_age_secs
+            })
+            .collect()
+        };
+
+        for (_, session) in expired {
+            if session.is_running() {
+                session.transport.kill().await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reaper_does_not_own_registry() {
+        let registry = TerminalRegistry::new();
+        let weak = Arc::downgrade(&registry.sessions);
+        drop(registry);
+        tokio::task::yield_now().await;
+        assert!(weak.upgrade().is_none());
     }
 }

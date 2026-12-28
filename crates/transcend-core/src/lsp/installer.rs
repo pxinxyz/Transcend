@@ -272,7 +272,10 @@ async fn probe_version(exec_path: &Path) -> Option<String> {
     // 1. Try `--version`
     if let Ok(Ok(output)) = tokio::time::timeout(
         Duration::from_millis(2000),
-        Command::new(exec_path).arg("--version").output(),
+        Command::new(exec_path)
+            .kill_on_drop(true)
+            .arg("--version")
+            .output(),
     )
     .await
         && output.status.success()
@@ -294,7 +297,10 @@ async fn probe_version(exec_path: &Path) -> Option<String> {
     // 2. Try `version` (e.g. gopls)
     if let Ok(Ok(output)) = tokio::time::timeout(
         Duration::from_millis(2000),
-        Command::new(exec_path).arg("version").output(),
+        Command::new(exec_path)
+            .kill_on_drop(true)
+            .arg("version")
+            .output(),
     )
     .await
         && output.status.success()
@@ -473,7 +479,8 @@ impl LspInstaller {
         #[cfg(not(windows))]
         child.args(["-c", recipe.command]);
 
-        let exec_result = tokio::time::timeout(Duration::from_secs(180), child.output()).await;
+        let exec_result =
+            tokio::time::timeout(Duration::from_secs(180), child.kill_on_drop(true).output()).await;
 
         let output = match exec_result {
             Ok(Ok(out)) => out,

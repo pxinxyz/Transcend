@@ -24,51 +24,47 @@ impl TerminalProjection {
         let folded = Self::fold_carriage_returns(&raw_text);
 
         // 3. Apply byte budget with head/tail slicing if needed
-        Self::slice_head_tail(&folded, max_bytes)
+        if folded.len() <= max_bytes {
+            (folded, false)
+        } else {
+            Self::slice_head_tail(&folded, max_bytes)
+        }
     }
 
     /// Folds lines with carriage returns (`\r`) to emulate terminal terminal-line overwrites.
     /// Emulates cursor rewinds where text after `\r` overwrites previous text on the line.
     pub fn fold_carriage_returns(text: &str) -> String {
-        let mut lines = Vec::new();
-
-        for raw_line in text.split('\n') {
-            if !raw_line.contains('\r') {
-                lines.push(raw_line.to_string());
+        let mut out = String::with_capacity(text.len());
+        let mut line = Vec::new();
+        for (i, raw) in text.split('\n').enumerate() {
+            if i != 0 {
+                out.push('\n');
+            }
+            let content = raw.strip_suffix('\r').unwrap_or(raw);
+            if !content.contains('\r') {
+                out.push_str(if raw.len() == content.len() {
+                    content
+                } else {
+                    content.trim_end_matches(' ')
+                });
                 continue;
             }
-
-            // Line contains carriage returns: process segments
-            let mut line_buf = Vec::<char>::new();
-            let mut cursor_col = 0;
-
-            let chars: Vec<char> = raw_line.chars().collect();
-            let mut i = 0;
-            while i < chars.len() {
-                let ch = chars[i];
-                if ch == '\r' {
-                    cursor_col = 0;
-                } else {
-                    if cursor_col < line_buf.len() {
-                        line_buf[cursor_col] = ch;
+            line.clear();
+            for segment in content.split('\r') {
+                for (i, c) in segment.chars().enumerate() {
+                    if let Some(slot) = line.get_mut(i) {
+                        *slot = c;
                     } else {
-                        // Pad with spaces if cursor jumped ahead
-                        while line_buf.len() < cursor_col {
-                            line_buf.push(' ');
-                        }
-                        line_buf.push(ch);
+                        line.push(c);
                     }
-                    cursor_col += 1;
                 }
-                i += 1;
             }
-
-            let folded_line: String = line_buf.into_iter().collect();
-            let trimmed_end = folded_line.trim_end_matches(' ');
-            lines.push(trimmed_end.to_string());
+            while line.last() == Some(&' ') {
+                line.pop();
+            }
+            out.extend(&line);
         }
-
-        lines.join("\n")
+        out
     }
 
     /// Slices text by byte budget preserving head and tail if truncation is necessary.
@@ -77,28 +73,20 @@ impl TerminalProjection {
             return (text.to_string(), false);
         }
 
-        let head_budget = (max_bytes / 4).min(4096);
-        let tail_budget = max_bytes.saturating_sub(head_budget);
-
-        // Find clean UTF-8 boundary for head
-        let head_idx = Self::floor_char_boundary(text, head_budget);
-        let head = &text[..head_idx];
-
-        // Find clean UTF-8 boundary for tail
-        let tail_start_raw = text.len().saturating_sub(tail_budget);
-        let tail_idx = Self::ceil_char_boundary(text, tail_start_raw);
-        let tail = &text[tail_idx..];
-
-        if head_idx >= tail_idx {
-            return (text.to_string(), false);
+        let marker = |n| format!("\n\n... [Transcend: omitted {n} bytes of middle output] ...\n\n");
+        let reserve = marker(text.len()).len();
+        if max_bytes < reserve + 8 {
+            let start = Self::ceil_char_boundary(text, text.len() - max_bytes);
+            return (text[start..].to_owned(), true);
         }
-
-        let omitted_bytes = text.len() - head.len() - tail.len();
-        let formatted = format!(
-            "{head}\n\n... [Transcend: omitted {omitted_bytes} bytes of middle output] ...\n\n{tail}"
-        );
-
-        (formatted, true)
+        let budget = max_bytes - reserve;
+        let head = Self::floor_char_boundary(text, (budget / 4).min(4096));
+        let tail = Self::ceil_char_boundary(text, text.len() - (budget - head));
+        let mut output = String::with_capacity(max_bytes);
+        output.push_str(&text[..head]);
+        output.push_str(&marker(tail - head));
+        output.push_str(&text[tail..]);
+        (output, true)
     }
 
     fn floor_char_boundary(s: &str, index: usize) -> usize {
@@ -142,5 +130,18 @@ mod tests {
         assert!(sliced.contains("HEADER LINE 1"));
         assert!(sliced.contains("FOOTER FINAL ERROR"));
         assert!(sliced.contains("omitted"));
+    }
+
+    #[test]
+    fn clipped_unicode_and_marker_always_fit() {
+        let text = format!("first{}last", "é🧭—".repeat(50));
+        for limit in 0..=text.len() {
+            let (out, clipped) = TerminalProjection::slice_head_tail(&text, limit);
+            assert!(out.len() <= limit);
+            assert_eq!(clipped, limit < text.len());
+            if limit >= 4 {
+                assert!(out.ends_with("last"));
+            }
+        }
     }
 }

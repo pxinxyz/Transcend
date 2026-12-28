@@ -9,6 +9,7 @@
 Transcend is a Rust MCP server for code analysis and file operations.
 MCP means Model Context Protocol.
 The server returns structured results for search, syntax analysis, file changes, and terminal sessions.
+The [source guide](docs/README.md) links every Rust module to its implementation notes.
 
 ## Features
 
@@ -76,6 +77,69 @@ The server converts tool schemas to the JSON Schema subset used by its transport
 
 The [server router](crates/transcend-server/src/lib.rs) defines the tool interface.
 The [protocol crate](crates/transcend-protocol) defines request and response types.
+
+### Search for code as written
+
+Use `options.literal` for text such as `items[0]` that also forms a valid regular expression.
+The following `search` request returns adjacent lines even when they match too.
+
+```json
+{
+  "pattern": "items[0]",
+  "path": "src",
+  "options": {
+    "literal": true,
+    "file_pattern": "*.rs",
+    "context_lines": 1,
+    "max_matches": 20,
+    "max_per_file": 3,
+    "max_empty_clusters": 0
+  }
+}
+```
+
+Results put files with the most matching lines first.
+By default, `search` returns up to 50 matching lines and up to 10 additional files with counts only.
+Use `total_files` and `directory_radar` for the full distribution.
+If `count_capped` is true, narrow the query for exact counts.
+File globs in `search` and `find_symbol` respect the hidden-file and ignore settings.
+
+Large files can use [AVX2 line counting](docs/crates/transcend-core/src/search/short.md) after the requested matches have been collected.
+The optimization covers eligible one- and two-byte ASCII patterns without context on x86-64 CPUs with AVX2 and POPCNT.
+Other searches continue through the grep matcher. No CPU flags or separate installation are required.
+
+### Patch related lines together
+
+`target_text` accepts non-empty literal text, including Unicode.
+For `target_span`, give zero-based UTF-8 byte offsets with an exclusive end.
+The [patch guide](docs/crates/transcend-core/src/patch.md) covers coordinates, validation, and failure handling.
+
+`batch_patch` applies each edit to the current buffer for its file.
+This dry run adds a conditional in two edits. Tree-sitter checks the completed file once both directives are in place.
+
+```json
+{
+  "dry_run": true,
+  "patches": [
+    {
+      "path": "flags.c",
+      "content": "int a;\nint b;\n",
+      "target_text": "int a;",
+      "replacement": "#if FEATURE\nint a;\n#else"
+    },
+    {
+      "path": "flags.c",
+      "target_text": "int b;",
+      "replacement": "int b;\n#endif"
+    }
+  ]
+}
+```
+
+The last result for each file reports `ast_validated` and `ast_valid`.
+Markdown has a registered grammar. YAML edits skip AST checks and report `ast_validated: false`.
+Leave batch-level `validate_ast` unset to keep validation on for code while opting out for a specific file.
+Set `validate_ast` to `false` on every edit for that file. An explicit batch setting overrides individual edits.
 
 ## Language support
 
