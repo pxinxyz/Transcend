@@ -1107,7 +1107,7 @@ dependencies = [
 
 [[package]]
 name = "transcend-cli"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "rmcp",
@@ -1121,7 +1121,7 @@ dependencies = [
 
 [[package]]
 name = "transcend-core"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "chrono",
  "globset",
@@ -1164,7 +1164,7 @@ dependencies = [
 
 [[package]]
 name = "transcend-protocol"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "schemars",
  "serde",
@@ -1173,7 +1173,7 @@ dependencies = [
 
 [[package]]
 name = "transcend-server"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "rmcp",

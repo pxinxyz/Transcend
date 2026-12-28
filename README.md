@@ -21,6 +21,18 @@ The [source guide](docs/README.md) links every Rust module to its implementation
 - Terminal tools start commands, stream output, accept input, and manage sessions.
 - The Git tool returns structured repository status.
 
+## Windows download
+
+Download `transcend.exe` and `SHA256SUMS.txt` from the [latest GitHub release](https://github.com/pxinxyz/Transcend/releases/latest).
+The Windows x86-64 executable is unsigned. Compare the hash returned by PowerShell with the entry in `SHA256SUMS.txt`.
+
+```powershell
+Get-FileHash .\transcend.exe -Algorithm SHA256
+```
+
+If the hashes match, run `.\transcend.exe --version` and point your MCP client at the executable as shown in [MCP configuration](#mcp-configuration).
+If you are upgrading from v2, check the [v3 migration notes](https://github.com/pxinxyz/Transcend/releases/tag/v3.0.0) for request and response changes.
+
 ## Build
 
 The build requires a Rust toolchain that supports the 2024 edition.
